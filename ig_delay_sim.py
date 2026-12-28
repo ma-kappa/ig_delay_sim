@@ -9,9 +9,11 @@ import tkinter as tk
 from tkinter import ttk
 
 from circuit_simulation import (
+    HISTORY_WINDOW_S,
     TL431_REF_CLAMP_V,
     TL431_MIN_CATHODE_CURRENT_A,
     CircuitSimulation,
+    fast_on_vr_resistance,
 )
 
 
@@ -31,6 +33,17 @@ PARTS_INFO = {
         "spec": "100kΩ / 1/4W（0.25W）",
         "role": "IGが入ったときにC1へ流れ込む電流を制限し、ONまでの遅延時間を作ります。",
         "note": "R2との分圧（100kΩ : 100kΩ）を形成します。TL431のREFクランプやRsの有無で、C1の最終電圧は変わります。",
+    },
+    "FAST_ON": {
+        "title": "高速ON回路（Da・Ra・Rb・VR・Db）",
+        "spec": "Ra 15kΩ / Rb 10kΩ / VR 250kΩ Aカーブ / Da・Db 1N4148等",
+        "role": "IG ON時だけC1を素早く充電し、OFF遅延を変えずにON遅延を短くします。",
+        "note": (
+            "IG→Da→Ra→分圧点→VR→Db→C1と接続し、分圧点とGNDの間にRbを入れます。"
+            "Da・Dbの帯側はC1側です。"
+            "C1が約4.5Vで充電が止まり、IG OFF時は逆流しません。"
+            "VRを大きくするとONが遅くなります（C1=220μF・直結で約0.9〜4.6秒）。"
+        ),
     },
     "D_fast": {
         "title": "D_fast（高速放電ダイオード：オプション）",
@@ -119,7 +132,7 @@ class DelayCircuitSimulator:
         self.root = root
         self.root.title("車載IG連動 遅延ON/OFF回路シミュレーター（TL431 + P-MOSFET）")
         self.root.geometry("1140x750")
-        self.root.minsize(1040, 700)
+        self.root.minsize(1040, 725)
 
         # OSごとの見やすいフォント設定
         sys_name = platform.system()
@@ -134,6 +147,9 @@ class DelayCircuitSimulator:
         self.circuit = CircuitSimulation()
         self.c1_uf = tk.DoubleVar(value=self.circuit.c1_uf)
         self.fast_discharge = tk.BooleanVar(value=self.circuit.fast_discharge)
+        self.fast_on = tk.BooleanVar(value=self.circuit.fast_on)
+        # VRの回転位置（0〜100%）
+        self.fast_on_vr = tk.DoubleVar(value=0.0)
         self.gate_resistor_enabled = tk.BooleanVar(
             value=self.circuit.gate_resistor_enabled
         )
@@ -145,7 +161,7 @@ class DelayCircuitSimulator:
         self.selected_part = "TL431"
 
         # 波形グラフに表示する時間幅（秒）
-        self.window_sec = 60.0
+        self.window_sec = HISTORY_WINDOW_S
 
         # 状態に応じて色を変えるための、パーツと配線のキャンバス要素ID
         self.part_shapes = {}
@@ -388,14 +404,43 @@ class DelayCircuitSimulator:
             command=self._on_circuit_options_change,
         ).pack(side=tk.LEFT)
 
-        # 高速放電ダイオード
+        # 高速ON回路と高速放電ダイオード
+        fast_options = ttk.Frame(ctrl_box)
+        fast_options.pack(fill=tk.X)
+        ttk.Checkbutton(
+            fast_options,
+            text="高速ON回路",
+            variable=self.fast_on,
+            command=self._on_circuit_options_change,
+        ).pack(side=tk.LEFT)
         self.chk_fast = ttk.Checkbutton(
-            ctrl_box,
-            text="高速放電ダイオード有効（GND時）",
+            fast_options,
+            text="高速放電（GND時）",
             variable=self.fast_discharge,
             command=self._on_fast_toggle,
         )
-        self.chk_fast.pack(anchor="w")
+        self.chk_fast.pack(side=tk.LEFT, padx=(8, 0))
+
+        # ON遅延を調整するVR（高速ON回路が有効な時だけ操作できる）
+        vr_frame = ttk.Frame(ctrl_box)
+        vr_frame.pack(fill=tk.X)
+        ttk.Label(
+            vr_frame, text="ON遅延 VR:", font=(self.font_family, 9, "bold")
+        ).pack(side=tk.LEFT)
+        self.lbl_vr_val = ttk.Label(
+            vr_frame, text="0 kΩ", width=8, anchor="e",
+            font=(self.font_family, 9, "bold"), foreground="#1f6feb",
+        )
+        self.lbl_vr_val.pack(side=tk.RIGHT)
+        self.scale_vr = ttk.Scale(
+            vr_frame,
+            from_=0,
+            to=100,
+            orient=tk.HORIZONTAL,
+            variable=self.fast_on_vr,
+            command=self._on_vr_change,
+        )
+        self.scale_vr.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
 
         # 再生速度
         speed_frame = ttk.Frame(ctrl_box)
@@ -420,7 +465,7 @@ class DelayCircuitSimulator:
         wave_box.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
 
         self.wave_canvas = tk.Canvas(
-            wave_box, width=760, height=255, bg="#0d1117", highlightthickness=0
+            wave_box, width=760, height=275, bg="#0d1117", highlightthickness=0
         )
         self.wave_canvas.pack(fill=tk.BOTH, expand=True)
 
@@ -457,6 +502,12 @@ class DelayCircuitSimulator:
         self.wire_items["d_fast"] = [
             c.create_line(80, 108, 80, 62, 104, 62, width=2, fill="#30363d", dash=(3, 3)),
             c.create_line(162, 62, 184, 62, 184, 108, width=2, fill="#30363d", dash=(3, 3)),
+        ]
+        # 高速ON回路の並列配線（R1の下側）とGNDへの接続
+        self.wire_items["fast_on"] = [
+            c.create_line(72, 108, 72, 168, 84, 168, width=2, fill="#30363d"),
+            c.create_line(164, 168, 174, 168, 174, 108, width=2, fill="#30363d"),
+            c.create_line(124, 192, 124, 300, width=2, fill="#30363d"),
         ]
         # R1 -> C1/R2の接続点 -> Rs -> TL431 REF
         self.wire_items["ref_node"] = [
@@ -510,6 +561,9 @@ class DelayCircuitSimulator:
         self._make_part_box("R1", 98, 92, 168, 124, "R1\n100kΩ", "#21262d")
         # D_fast
         self._make_part_box("D_fast", 104, 46, 162, 78, "◀| D_fast", "#161b22")
+        # 高速ON回路
+        self._make_part_box("FAST_ON", 84, 144, 164, 192, "高速ON回路\nVR 0kΩ", "#161b22")
+        self.txt_fast_on_label = c.find_withtag("label_FAST_ON")[0]
         # C1
         self._make_part_box("C1", 180, 168, 230, 240, "C1\n220μF", "#21262d")
         self.txt_c1_label = c.find_withtag("label_C1")[0]
@@ -628,6 +682,18 @@ class DelayCircuitSimulator:
         self.sch_canvas.itemconfig(self.txt_c1_label, text=f"C1\n{c_uf}μF")
         self._update_tau_label()
 
+    def _on_vr_change(self, _=None):
+        """VRの回転位置を抵抗値に換算し、モデル、表示、遅延の目安に反映する。"""
+        self.circuit.fast_on_vr_ohm = fast_on_vr_resistance(
+            self.fast_on_vr.get() / 100.0
+        )
+        vr_kohm = self.circuit.fast_on_vr_ohm / 1000.0
+        self.lbl_vr_val.config(text=f"{vr_kohm:.0f} kΩ")
+        self.sch_canvas.itemconfig(
+            self.txt_fast_on_label, text=f"高速ON回路\nVR {vr_kohm:.0f}kΩ"
+        )
+        self._update_tau_label()
+
     def _on_fast_toggle(self):
         """高速放電ダイオードの有無をモデルと表示に反映する。"""
         self.circuit.fast_discharge = self.fast_discharge.get()
@@ -639,6 +705,8 @@ class DelayCircuitSimulator:
         self.circuit.gate_resistor_enabled = self.gate_resistor_enabled.get()
         self.circuit.ref_series_resistor = self.ref_series_resistor.get()
         self.circuit.ig_off_mode = self.ig_off_mode.get()
+        self.circuit.fast_on = self.fast_on.get()
+        self.scale_vr.state(["!disabled" if self.circuit.fast_on else "disabled"])
         self._update_tau_label()
         self._update_schematic_visuals()
         self._update_status_labels()
@@ -747,6 +815,14 @@ class DelayCircuitSimulator:
         for item in self.wire_items["d_fast"]:
             c.itemconfig(item, fill=d_color, dash=() if d_fast_active else (3, 3))
 
+        # 高速ON回路の表示切替（IG ON中は橙）
+        fast_on = self.circuit.fast_on
+        fast_on_color = "#21262d"
+        if fast_on:
+            fast_on_color = ig_color if self.circuit.ig_on else "#8b949e"
+        for item in self.wire_items["fast_on"]:
+            c.itemconfig(item, fill=fast_on_color, dash=() if fast_on else (3, 3))
+
         # C1/REFノードの色（導通中は緑、充電・放電中は黄、ほぼ0Vなら灰）
         ref_color = "#3fb950" if self.circuit.tl431_on else ("#d29922" if self.circuit.v_ref > 0.1 else "#484f58")
         for item in self.wire_items["ref_node"]:
@@ -775,6 +851,9 @@ class DelayCircuitSimulator:
                     text_color = "#484f58"
                 elif not self.circuit.ig_on and self.circuit.v_ref > 0.05:
                     fill = "#1f6feb"
+            elif key == "FAST_ON" and not fast_on:
+                fill = "#161b22"
+                text_color = "#484f58"
             elif key == "TL431" and self.circuit.tl431_on:
                 fill = "#238636"
             elif key == "MOSFET" and self.circuit.mosfet_on:
@@ -786,7 +865,10 @@ class DelayCircuitSimulator:
                 outline = "#ffd33d"
                 width = 3.0
             else:
-                outline = "#58a6ff" if (key != "D_fast" or d_fast_active) else "#30363d"
+                disabled = (key == "D_fast" and not d_fast_active) or (
+                    key == "FAST_ON" and not fast_on
+                )
+                outline = "#30363d" if disabled else "#58a6ff"
                 width = 1.5
 
             c.itemconfig(rect, fill=fill, outline=outline, width=width)

@@ -31,6 +31,23 @@ GATE_PULLUP_RESISTANCE_OHM = 10e3
 FAST_DISCHARGE_TAU_S = 0.45
 # C1とREFの間に入れる直列抵抗Rs（オプション）の比較用の値。
 REF_SERIES_RESISTANCE_OHM = 100e3
+# 高速ON回路：IG→Da→Ra→分圧点（Rb→GND）→VR→Db→C1 の充電専用経路。
+# C1がある程度充電されるとDbが切れるため、満充電電圧とOFF遅延には影響しない。
+FAST_ON_RA_OHM = 15e3
+FAST_ON_RB_OHM = 10e3
+FAST_ON_DIODE_V = 0.7
+# ON遅延を調整する可変抵抗VRの全抵抗値と、Aカーブの回転50%での抵抗比。
+FAST_ON_VR_MAX_OHM = 250e3
+VR_TAPER_MIDPOINT_RATIO = 0.15
+# 波形表示のために履歴を残す時間幅（シミュレーション時間の秒数）。
+HISTORY_WINDOW_S = 60.0
+
+
+def fast_on_vr_resistance(rotation):
+    """VRの回転位置（0〜1）を、Aカーブを指数関数で近似した抵抗値に変換する。"""
+    rotation = max(0.0, min(1.0, rotation))
+    base = (1.0 / VR_TAPER_MIDPOINT_RATIO - 1.0) ** 2
+    return FAST_ON_VR_MAX_OHM * (base**rotation - 1.0) / (base - 1.0)
 
 
 class CircuitSimulation:
@@ -53,8 +70,10 @@ class CircuitSimulation:
         self.ig_off_mode = "open"
         self.ref_series_resistor = False
         self.gate_resistor_enabled = False
-        # 波形表示用の履歴。上限を超えると古い点から捨てる。
-        self.history = deque(maxlen=600)
+        self.fast_on = True
+        self.fast_on_vr_ohm = 0.0
+        # 波形表示用の履歴。点数ではなく時間で管理し、再生速度に依存させない。
+        self.history = deque()
         self.reset()
 
     def reset(self):
@@ -88,16 +107,70 @@ class CircuitSimulation:
         """
         return self.v_th + TL431_REF_INPUT_CURRENT_A * self._ref_series_resistance()
 
-    def _charge_parameters(self):
-        """非クランプ時の充電について、C1の収束電圧と時定数を返す。
+    def _release_cap_voltage(self):
+        """REFがクランプ電圧になる境界でのC1電圧を返す。"""
+        return (
+            TL431_REF_CLAMP_V
+            + TL431_REF_INPUT_CURRENT_A * self._ref_series_resistance()
+        )
 
-        IG・R1・R2をテブナン等価回路に置き換え、REF入力電流による降下を引く。
+    def _fast_on_cutoff_voltage(self):
+        """高速ON回路のDbが切れるC1電圧を返す。"""
+        ratio = FAST_ON_RB_OHM / (FAST_ON_RA_OHM + FAST_ON_RB_OHM)
+        return (self.v_bat - FAST_ON_DIODE_V) * ratio - FAST_ON_DIODE_V
+
+    def _charge_segment(self, v_c1, tl431_on):
+        """IG ON時の、現在のC1電圧に対応する区間の応答を返す。
+
+        戻り値は（収束電圧, 時定数, 次の境界電圧）。収束するまで回路の状態が
+        変わらない場合、境界電圧はNoneになる。
         """
-        r_th = self.r1 * self.r2 / (self.r1 + self.r2)
-        v_divider = self.v_bat * self.r2 / (self.r1 + self.r2)
-        v_eq = v_divider - TL431_REF_INPUT_CURRENT_A * r_th
-        tau = r_th * self._capacitance_f()
-        return v_eq, tau
+        r_series = self._ref_series_resistance()
+        v_release = self._release_cap_voltage()
+        v_cutoff = self._fast_on_cutoff_voltage()
+
+        # C1ノードに流れ込む電流を「current - conductance × C1電圧」で表す。
+        conductance = 1.0 / self.r1 + 1.0 / self.r2
+        current = self.v_bat / self.r1
+        if tl431_on and r_series and v_c1 >= v_release:
+            # クランプ中はREFを固定電圧源とみなす。
+            conductance += 1.0 / r_series
+            current += TL431_REF_CLAMP_V / r_series
+        else:
+            current -= TL431_REF_INPUT_CURRENT_A
+
+        # 境界上では、高速ON回路なしで電圧が下がる場合だけDbが導通する。
+        if self.fast_on and (
+            v_c1 < v_cutoff
+            or (v_c1 == v_cutoff and current / conductance < v_cutoff)
+        ):
+            # RaとRbの並列にVRが直列に入る。VRは充電の速さだけを変え、
+            # Dbが切れる電圧は変えない。
+            r_divider = (
+                FAST_ON_RA_OHM
+                * FAST_ON_RB_OHM
+                / (FAST_ON_RA_OHM + FAST_ON_RB_OHM)
+            )
+            g_fast = 1.0 / (r_divider + self.fast_on_vr_ohm)
+            conductance += g_fast
+            current += v_cutoff * g_fast
+
+        v_eq = current / conductance
+        tau = self._capacitance_f() / conductance
+
+        # 収束電圧までの間で最初に通過する境界を探す。
+        boundaries = []
+        if tl431_on:
+            boundaries.append(v_release)
+        else:
+            boundaries.append(self._trip_cap_voltage())
+        if self.fast_on:
+            boundaries.append(v_cutoff)
+        if v_eq > v_c1:
+            crossed = [v for v in boundaries if v_c1 < v < v_eq]
+            return v_eq, tau, min(crossed, default=None)
+        crossed = [v for v in boundaries if v_eq < v < v_c1]
+        return v_eq, tau, max(crossed, default=None)
 
     def _off_resistance(self):
         """IG OFF時にC1から見た等価放電抵抗を返す。"""
@@ -124,24 +197,10 @@ class CircuitSimulation:
         v_eq = -TL431_REF_INPUT_CURRENT_A * r_discharge
         return v_eq, tau
 
-    def _clamped_charge_parameters(self):
-        """REFクランプ中の充電について、C1の収束電圧と時定数を返す。
-
-        REFを固定電圧源とみなし、R1・R2・Rsが接続されたC1ノードを解く。
-        Rsによる除算を含むため、Rsありの場合にだけ使用する。
-        """
-        r_series = self._ref_series_resistance()
-        conductance = 1.0 / self.r1 + 1.0 / self.r2 + 1.0 / r_series
-        v_eq = (
-            self.v_bat / self.r1 + TL431_REF_CLAMP_V / r_series
-        ) / conductance
-        tau = self._capacitance_f() / conductance
-        return v_eq, tau
-
     def _clamped_discharge_parameters(self):
         """REFクランプ中の放電について、C1の収束電圧と時定数を返す。
 
-        _clamped_charge_parameters()と同じく、Rsありの場合にだけ使用する。
+        REFを固定電圧源とみなす。Rsによる除算を含むため、Rsありの場合にだけ使用する。
         """
         r_discharge = self._off_resistance()
         r_series = self._ref_series_resistance()
@@ -176,18 +235,37 @@ class CircuitSimulation:
 
     def _fully_charged_voltage(self):
         """IG ONを十分長く続けた時のC1電圧を返す。"""
-        v_normal_eq, _ = self._charge_parameters()
-        if not self.ref_series_resistor:
-            return min(v_normal_eq, TL431_REF_CLAMP_V)
+        v_c1 = 0.0
+        tl431_on = False
+        while True:
+            # 直結ではC1とREFが同電位のため、C1もクランプ電圧で止まる。
+            if (
+                tl431_on
+                and not self.ref_series_resistor
+                and v_c1 >= TL431_REF_CLAMP_V
+            ):
+                return TL431_REF_CLAMP_V
+            v_eq, _, boundary = self._charge_segment(v_c1, tl431_on)
+            if boundary is None:
+                return v_eq
+            v_c1 = boundary
+            if v_c1 >= self._trip_cap_voltage():
+                tl431_on = True
 
-        # v_releaseは、REFがクランプ電圧になる境界でのC1電圧。
-        # クランプ中の収束電圧が境界以上なら、クランプしたまま安定する。
-        v_clamped_eq, _ = self._clamped_charge_parameters()
-        v_release = (
-            TL431_REF_CLAMP_V
-            + TL431_REF_INPUT_CURRENT_A * REF_SERIES_RESISTANCE_OHM
-        )
-        return v_clamped_eq if v_clamped_eq >= v_release else v_normal_eq
+    def _time_to_trip(self):
+        """C1が0Vの状態から、TL431が導通するまでの時間を返す。"""
+        v_c1 = 0.0
+        elapsed = 0.0
+        v_trip = self._trip_cap_voltage()
+        while v_c1 < v_trip:
+            v_eq, tau, boundary = self._charge_segment(v_c1, False)
+            if boundary is None:
+                return math.inf
+            elapsed += self._time_to_threshold(
+                v_c1, v_eq, tau, boundary, rising=True
+            )
+            v_c1 = boundary
+        return elapsed
 
     def estimate_delays(self):
         """ON遅延とOFF遅延の推定値を秒単位の組で返す。
@@ -195,16 +273,11 @@ class CircuitSimulation:
         ON遅延はC1が0Vの状態から、OFF遅延は満充電の状態から計算する。
         しきい値に到達しない条件では無限大になる。
         """
-        v_charge_eq, tau_on = self._charge_parameters()
-        t_on = self._time_to_threshold(
-            0.0, v_charge_eq, tau_on, self._trip_cap_voltage(), rising=True
-        )
+        t_on = self._time_to_trip()
 
         v_start_off = self._fully_charged_voltage()
         r_series = self._ref_series_resistance()
-        v_release = (
-            TL431_REF_CLAMP_V + TL431_REF_INPUT_CURRENT_A * r_series
-        )
+        v_release = self._release_cap_voltage()
         t_off = 0.0
 
         # Rsありで満充電がクランプ領域内なら、まず境界まで放電する時間を加える。
@@ -237,7 +310,7 @@ class CircuitSimulation:
         remaining = max(0.0, dt_sim)
         r_series = self._ref_series_resistance()
         v_trip = self._trip_cap_voltage()
-        v_release = TL431_REF_CLAMP_V + TL431_REF_INPUT_CURRENT_A * r_series
+        v_release = self._release_cap_voltage()
 
         # しきい値やクランプ境界をまたぐ場合は、その時点で刻みを分割し、
         # 残り時間を次の区間の式で計算する。回数の上限は無限ループ防止用。
@@ -245,90 +318,34 @@ class CircuitSimulation:
             if remaining <= 1e-12:
                 break
 
-            # TL431遮断中：IG ONなら充電、IG OFFなら通常放電
-            if not self.tl431_on:
-                if self.ig_on:
-                    v_eq, tau = self._charge_parameters()
-                    t_cross = self._time_to_threshold(
-                        self.v_c1, v_eq, tau, v_trip, rising=True
-                    )
-                    if t_cross <= remaining:
-                        self.v_c1 = v_trip
-                        self.tl431_on = True
-                        remaining = max(0.0, remaining - t_cross)
-                        continue
-                    self.v_c1 = self._advance_rc(
-                        self.v_c1, v_eq, tau, remaining
-                    )
-                else:
-                    v_eq, tau = self._normal_discharge_parameters()
-                    self.v_c1 = self._advance_rc(
-                        self.v_c1, v_eq, tau, remaining
-                    )
-                remaining = 0.0
-                continue
-
-            # TL431導通中かつIG ON
             if self.ig_on:
-                if r_series == 0.0:
-                    # 直結ではC1とREFが同電位のため、C1もクランプ電圧で止まる。
-                    if self.v_c1 >= TL431_REF_CLAMP_V:
-                        self.v_c1 = TL431_REF_CLAMP_V
-                        remaining = 0.0
-                        continue
-                    v_eq, tau = self._charge_parameters()
-                    if v_eq > TL431_REF_CLAMP_V:
-                        t_clamp = self._time_to_threshold(
-                            self.v_c1,
-                            v_eq,
-                            tau,
-                            TL431_REF_CLAMP_V,
-                            rising=True,
-                        )
-                        if t_clamp <= remaining:
-                            self.v_c1 = TL431_REF_CLAMP_V
-                            remaining = max(0.0, remaining - t_clamp)
-                            continue
-                    self.v_c1 = self._advance_rc(
-                        self.v_c1, v_eq, tau, remaining
-                    )
-                    remaining = 0.0
-                    continue
+                # 直結ではC1とREFが同電位のため、C1もクランプ電圧で止まる。
+                if (
+                    self.tl431_on
+                    and r_series == 0.0
+                    and self.v_c1 >= TL431_REF_CLAMP_V
+                ):
+                    self.v_c1 = TL431_REF_CLAMP_V
+                    break
 
-                # Rsあり・クランプ前：境界に達するまでは通常の充電式で進める。
-                if self.v_c1 < v_release:
-                    v_eq, tau = self._charge_parameters()
-                    if v_eq > v_release:
-                        t_release = self._time_to_threshold(
-                            self.v_c1, v_eq, tau, v_release, rising=True
-                        )
-                        if t_release <= remaining:
-                            self.v_c1 = v_release
-                            remaining = max(0.0, remaining - t_release)
-                            continue
-                    self.v_c1 = self._advance_rc(
-                        self.v_c1, v_eq, tau, remaining
+                v_eq, tau, boundary = self._charge_segment(
+                    self.v_c1, self.tl431_on
+                )
+                if boundary is not None:
+                    t_boundary = self._time_to_threshold(
+                        self.v_c1, v_eq, tau, boundary, rising=v_eq > self.v_c1
                     )
-                    remaining = 0.0
-                    continue
-
-                # Rsあり・クランプ中：REFを固定したままC1の充電が続く。
-                # 収束電圧が境界より低い場合は、境界まで下がってクランプが外れる。
-                v_eq, tau = self._clamped_charge_parameters()
-                if v_eq < v_release:
-                    t_release = self._time_to_threshold(
-                        self.v_c1, v_eq, tau, v_release, rising=False
-                    )
-                    if t_release <= remaining:
-                        self.v_c1 = v_release
-                        remaining = max(0.0, remaining - t_release)
+                    if t_boundary <= remaining:
+                        self.v_c1 = boundary
+                        remaining -= t_boundary
+                        if boundary == v_trip:
+                            self.tl431_on = True
                         continue
                 self.v_c1 = self._advance_rc(self.v_c1, v_eq, tau, remaining)
-                remaining = 0.0
-                continue
+                break
 
             # TL431導通中かつIG OFF：Rsありなら、まずクランプ中の放電を計算する。
-            if r_series and self.v_c1 > v_release:
+            if self.tl431_on and r_series and self.v_c1 > v_release:
                 v_eq, tau = self._clamped_discharge_parameters()
                 t_release = self._time_to_threshold(
                     self.v_c1, v_eq, tau, v_release, rising=False
@@ -341,7 +358,7 @@ class CircuitSimulation:
                 remaining = 0.0
                 continue
 
-            # クランプ領域を抜けた後の通常放電（TL431の遮断はループ後に判定）
+            # TL431遮断中、またはクランプ解除後の通常放電（遮断はループ後に判定）
             v_eq, tau = self._normal_discharge_parameters()
             self.v_c1 = self._advance_rc(self.v_c1, v_eq, tau, remaining)
             remaining = 0.0
@@ -382,6 +399,9 @@ class CircuitSimulation:
         self.history.append(
             (self.sim_time, self.v_c1, self.v_ref, self.mosfet_on)
         )
+        # 表示範囲より古い点を捨てる。
+        while self.history[0][0] < self.sim_time - HISTORY_WINDOW_S:
+            self.history.popleft()
 
     def _update_ref_voltage(self):
         """C1電圧とTL431の状態からREF電圧を求める。"""

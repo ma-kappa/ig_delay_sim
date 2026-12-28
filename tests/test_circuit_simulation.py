@@ -3,13 +3,16 @@
 import unittest
 
 from circuit_simulation import (
+    FAST_ON_VR_MAX_OHM,
     GATE_CATHODE_RESISTANCE_OHM,
     GATE_ZENER_V,
+    HISTORY_WINDOW_S,
     TL431_ON_CATHODE_V,
     TL431_REF_CLAMP_V,
     TL431_REF_INPUT_CURRENT_A,
     TL431_REF_THRESHOLD_V,
     CircuitSimulation,
+    fast_on_vr_resistance,
 )
 
 
@@ -54,6 +57,7 @@ class CircuitSimulationTests(unittest.TestCase):
         for (ref_series, mode), values in expected.items():
             # 期待値は（ON遅延, OFF遅延）の秒数
             circuit = CircuitSimulation()
+            circuit.fast_on = False
             circuit.ref_series_resistor = ref_series
             circuit.ig_off_mode = mode
             delays = circuit.estimate_delays()
@@ -149,6 +153,88 @@ class CircuitSimulationTests(unittest.TestCase):
 
         self.assertAlmostEqual(open_fast.v_c1, open_normal.v_c1)
         self.assertLess(ground_fast.v_c1, ground_normal.v_c1)
+
+    # 高速ON回路はON遅延だけを約1秒に縮め、OFF遅延と満充電電圧を変えないこと
+    def test_fast_on_shortens_only_the_on_delay(self):
+        for ref_series in (False, True):
+            for mode in ("open", "ground"):
+                for v_bat in (12.0, 13.8, 14.4, 16.0):
+                    normal = CircuitSimulation()
+                    fast = CircuitSimulation()
+                    normal.fast_on = False
+                    fast.fast_on = True
+                    for circuit in (normal, fast):
+                        circuit.v_bat = v_bat
+                        circuit.ref_series_resistor = ref_series
+                        circuit.ig_off_mode = mode
+                    normal_on, normal_off = normal.estimate_delays()
+                    fast_on, fast_off = fast.estimate_delays()
+                    with self.subTest(ref_series=ref_series, mode=mode, v_bat=v_bat):
+                        self.assertLess(fast_on, normal_on / 3)
+                        self.assertAlmostEqual(fast_off, normal_off)
+                        for circuit in (normal, fast):
+                            circuit.ig_on = True
+                            circuit.advance(1000.0)
+                        self.assertAlmostEqual(fast.v_c1, normal.v_c1)
+
+    # VRを回すとON遅延だけが約1〜5秒の範囲で単調に延び、OFF遅延は変わらないこと
+    def test_vr_adjusts_only_the_on_delay(self):
+        expected = {False: (0.87, 4.61), True: (1.10, 5.62)}
+        for ref_series, (shortest, longest) in expected.items():
+            for mode in ("open", "ground"):
+                circuit = CircuitSimulation()
+                circuit.ref_series_resistor = ref_series
+                circuit.ig_off_mode = mode
+                delays = []
+                for step in range(11):
+                    circuit.fast_on_vr_ohm = fast_on_vr_resistance(step / 10)
+                    delays.append(circuit.estimate_delays())
+                on_delays = [t_on for t_on, _ in delays]
+                with self.subTest(ref_series=ref_series, mode=mode):
+                    self.assertAlmostEqual(on_delays[0], shortest, places=2)
+                    self.assertAlmostEqual(on_delays[-1], longest, places=2)
+                    self.assertEqual(on_delays, sorted(set(on_delays)))
+                    for _, t_off in delays:
+                        self.assertAlmostEqual(t_off, delays[0][1])
+
+    # Aカーブの両端と中央の抵抗値が仕様どおりで、範囲外は端に丸めること
+    def test_vr_taper(self):
+        self.assertAlmostEqual(fast_on_vr_resistance(0.0), 0.0)
+        self.assertAlmostEqual(fast_on_vr_resistance(0.5), 0.15 * FAST_ON_VR_MAX_OHM)
+        self.assertAlmostEqual(fast_on_vr_resistance(1.0), FAST_ON_VR_MAX_OHM)
+        self.assertAlmostEqual(fast_on_vr_resistance(2.0), FAST_ON_VR_MAX_OHM)
+
+    # GUIと同じ細かい刻みで進めても、ON/OFFの時刻が推定値と合うこと
+    def test_small_steps_match_estimated_delays_with_fast_on(self):
+        dt = 0.033
+        for ref_series in (False, True):
+            circuit = CircuitSimulation()
+            circuit.ref_series_resistor = ref_series
+            t_on, t_off = circuit.estimate_delays()
+            circuit.ig_on = True
+            while not circuit.tl431_on and circuit.sim_time < 60.0:
+                circuit.advance(dt)
+            with self.subTest(ref_series=ref_series):
+                self.assertAlmostEqual(circuit.sim_time, t_on, delta=dt)
+                for _ in range(6000):
+                    circuit.advance(dt)
+                circuit.ig_on = False
+                start = circuit.sim_time
+                while circuit.tl431_on and circuit.sim_time < start + 60.0:
+                    circuit.advance(dt)
+                self.assertAlmostEqual(circuit.sim_time - start, t_off, delta=dt)
+
+    # どの再生速度でも、履歴が直近60秒分を保持し、それより古い点を捨てること
+    def test_history_covers_display_window_at_every_speed(self):
+        for speed in (1.0, 5.0, 10.0):
+            dt = 0.033 * speed
+            circuit = CircuitSimulation()
+            while circuit.sim_time < 150.0:
+                circuit.advance(dt)
+            span = circuit.sim_time - circuit.history[0][0]
+            with self.subTest(speed=speed):
+                self.assertLessEqual(span, HISTORY_WINDOW_S)
+                self.assertGreater(span, HISTORY_WINDOW_S - 2 * dt)
 
     # リセットで動作状態と履歴が初期値に戻ること
     def test_reset_restores_initial_simulation_state(self):
