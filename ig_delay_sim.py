@@ -1,64 +1,101 @@
+"""車載IG連動 遅延ON/OFF回路シミュレーターのTkinter GUI。
+
+回路の計算はcircuit_simulation.pyに任せ、ここでは表示と操作を扱う。
+"""
+
 import math
 import platform
 import tkinter as tk
 from tkinter import ttk
 
-from circuit_simulation import CircuitSimulation
+from circuit_simulation import (
+    TL431_REF_CLAMP_V,
+    TL431_MIN_CATHODE_CURRENT_A,
+    CircuitSimulation,
+)
 
 
+# 回路図のパーツをクリックした時に表示する解説。キーはパーツの識別子と共通。
 PARTS_INFO = {
     "IG": {
         "title": "IG（イグニッション電源入力）",
-        "spec": "13.8V（エンジン稼働時想定） / OFF時は開放",
+        "spec": "13.8V（想定） / OFF時はオープンまたはGND",
         "role": "車のキーON/ACCに連動する制御信号の入力元です。",
         "note": (
             "車載環境ではIG OFF時に他の電装品経由でGNDへ落ちる場合があり、"
-            "その場合はR1とR2の両方で放電するためOFF遅延が約半分になります。"
+            "GNDに落ちる設定ではR1とR2の両方で放電します。"
         ),
     },
     "R1": {
         "title": "R1（充電用抵抗）",
         "spec": "100kΩ / 1/4W（0.25W）",
         "role": "IGが入ったときにC1へ流れ込む電流を制限し、ONまでの遅延時間を作ります。",
-        "note": "R2との分圧（100kΩ : 100kΩ）により、C1の最終電圧をIG電圧の約半分（約6.9V）に抑えます。",
+        "note": "R2との分圧（100kΩ : 100kΩ）を形成します。TL431のREFクランプやRsの有無で、C1の最終電圧は変わります。",
     },
     "D_fast": {
         "title": "D_fast（高速放電ダイオード：オプション）",
         "spec": "小信号ダイオード（1N4148など）",
-        "role": "IGが切れた際、C1の電荷をR1をバイパスして瞬時に逃がし、OFF遅延をなくします。",
+        "role": "IGがGNDに落ちた際、C1の電荷をR1をバイパスして速く逃がします。",
         "note": "カソード（帯側）をIG側、アノードをC1/REF側に接続します。有効時はIGラインがGNDへ落ちる前提の動作です。",
     },
     "C1": {
         "title": "C1（遅延用電解コンデンサ）",
         "spec": "220μF（可変100〜470μF） / 耐圧16V〜25V / 105℃品",
         "role": "電荷をゆっくり溜めてゆっくり放出することで、ON/OFFの遅延時間を生み出す心臓部です。",
-        "note": "車内は高温になるため85℃品ではなく必ず105℃品を選定してください。極性あり（＋をREF側、−をGND側）。",
+        "note": "車内は高温になるため85℃品ではなく必ず105℃品を選定してください。極性あり（＋をタイマーノード側、−をGND側）。",
     },
     "R2": {
         "title": "R2（分圧・放電用抵抗）",
         "spec": "100kΩ / 1/4W（0.25W）",
         "role": "R1と組んでREFの最終電圧を決め、IG OFF時にはC1の電荷をGNDへゆっくり逃がします。",
-        "note": "IG OFF時の放電時定数は τ = R2 × C1 となります（220μF時 約22秒）。",
+        "note": "IGがオープンならR2、GNDに落ちるならR1とR2の並列でC1が放電します。RsありではREF側にも電流経路があります。",
     },
     "TL431": {
         "title": "TL431（シャントレギュレータ）",
         "spec": "基準電圧 2.5V / 最小動作電流 1mA（TO-92等）",
-        "role": "REF端子が2.5Vを超えた瞬間にカソード〜アノード間を一気に導通させる精密スイッチとして使います。",
-        "note": "ピン配列（REF / A / K）の誤配線に注意。ON時のカソード電圧は約2.0Vになります。",
+        "role": "REF入力と内部基準を比較し、カソード電流を制御します。",
+        "note": (
+            f"比較動作中のREF上限を約{TL431_REF_CLAMP_V:.1f}Vとしてモデル化しています。"
+            "SNVAA58とTI E2Eの説明に基づく近似で、実際の上限はK電圧・電流・型番に依存します。"
+            "モデルのREF入力電流は最大値を使った定電流近似です。"
+            "ピン配列（REF / A / K）と型番別の入力条件を確認してください。"
+        ),
     },
     "R3": {
         "title": "R3（ゲートプルアップ抵抗）",
         "spec": "10kΩ（安定重視なら4.7kΩ） / 1/4W",
         "role": "待機中（TL431 OFF時）にP-MOSFETのゲートを+Bと同電位に引き上げ、確実にOFFを保ちます。",
-        "note": "TL431の安定動作には1mA以上が必要なため、+B=12V付近での確実性を上げるなら4.7kΩ（約2mA）も推奨です。",
+        "note": (
+            "この表示・計算ではR3=10kΩです。TL431電流は+B、R3、ゲート電圧で変わります。"
+            "本シミュレーターのゲート電流は理想化した概算です。"
+        ),
     },
     "ZD": {
         "title": "ZD（ゲート保護ツェナーダイオード）",
         "spec": "12V / 0.5W〜1W",
-        "role": "ソース−ゲート間の電圧が過大になり、P-MOSFETのゲート酸化膜が破壊されるのを防ぎます。",
+        "role": "ソース−ゲート間の過大な電圧を抑えるために接続します。",
         "note": (
             "カソード（帯側）を+B（ソース側）、アノードをゲート側に接続します。"
-            "実機ではサージ対策としてゲートとTL431カソード間に1kΩ〜2.2kΩの保護抵抗を入れるとさらに安全です。"
+            "Rkがある場合、モデルではVGSを12Vに制限し、ZD電流も推定します。"
+            "サージ時のVGSと抵抗・ZDの定格は実部品で確認してください。"
+        ),
+    },
+    "Rk": {
+        "title": "Rk（ゲート・TL431間の直列抵抗）",
+        "spec": "シミュレーション比較値 1kΩ",
+        "role": "ゲート・R3・ZDの接続点とTL431カソードの間に入り、ZD電流を制限します。",
+        "note": (
+            "R3=10kΩ、TL431 K=2V、ZD=12Vの理想近似で電流・VGSを計算します。"
+            "1kΩでは+B=35V時のRk損失は約0.44Wとなるため、実機で定格を確認してください。"
+        ),
+    },
+    "Rs": {
+        "title": "Rs（C1–REF間の直列抵抗）",
+        "spec": "シミュレーション比較値 100kΩ",
+        "role": "C1電圧とTL431 REF電圧を分け、REFクランプ中もC1が充電できるモデルにします。",
+        "note": (
+            "モデルではIREFを最大4μA、REFクランプを約2.7Vと仮定します。"
+            "これらは品番・動作条件に依存する簡易モデル値です。"
         ),
     },
     "MOSFET": {
@@ -77,6 +114,7 @@ PARTS_INFO = {
 
 
 class DelayCircuitSimulator:
+    """回路図・操作パネル・波形を表示し、計算モデルを駆動するGUI。"""
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("車載IG連動 遅延ON/OFF回路シミュレーター（TL431 + P-MOSFET）")
@@ -92,14 +130,24 @@ class DelayCircuitSimulator:
         else:
             self.font_family = "Sans"
 
+        # 計算モデルと、その初期値に合わせた画面入力用の変数
         self.circuit = CircuitSimulation()
         self.c1_uf = tk.DoubleVar(value=self.circuit.c1_uf)
         self.fast_discharge = tk.BooleanVar(value=self.circuit.fast_discharge)
+        self.gate_resistor_enabled = tk.BooleanVar(
+            value=self.circuit.gate_resistor_enabled
+        )
+        self.ref_series_resistor = tk.BooleanVar(
+            value=self.circuit.ref_series_resistor
+        )
+        self.ig_off_mode = tk.StringVar(value=self.circuit.ig_off_mode)
         self.speed_mult = tk.DoubleVar(value=5.0)
         self.selected_part = "TL431"
 
+        # 波形グラフに表示する時間幅（秒）
         self.window_sec = 60.0
 
+        # 状態に応じて色を変えるための、パーツと配線のキャンバス要素ID
         self.part_shapes = {}
         self.wire_items = {}
 
@@ -107,6 +155,8 @@ class DelayCircuitSimulator:
         self._draw_schematic_base()
         self._select_part("TL431")
         self._update_schematic_visuals()
+        self._update_status_labels()
+        self._update_tau_label()
         self._draw_waveform()
 
         # シミュレーションループ開始（33ms間隔 ≒ 30FPS）
@@ -114,6 +164,7 @@ class DelayCircuitSimulator:
         self.root.after(int(self.dt_real * 1000), self._tick)
 
     def _build_ui(self):
+        """回路図、動作モニター、解説、操作パネル、波形の各領域を配置する。"""
         style = ttk.Style()
         try:
             style.theme_use("clam")
@@ -153,7 +204,8 @@ class DelayCircuitSimulator:
         self.lbl_time.grid(row=0, column=0, sticky="w", padx=4, pady=2)
 
         self.lbl_vref = ttk.Label(
-            status_box, text="REF (C1) 電圧: 0.00 V", font=(self.font_family, 10, "bold")
+            status_box, text="C1: 0.00 V / REF: 0.00 V",
+            font=(self.font_family, 9, "bold"), wraplength=190,
         )
         self.lbl_vref.grid(row=0, column=1, sticky="w", padx=10, pady=2)
 
@@ -167,6 +219,16 @@ class DelayCircuitSimulator:
         )
         self.lbl_tl431.grid(row=1, column=1, sticky="w", padx=10, pady=2)
 
+        self.lbl_vgs = ttk.Label(status_box, text="VGS: 0.00 V", font=(self.font_family, 9))
+        self.lbl_vgs.grid(row=2, column=0, sticky="w", padx=4, pady=2)
+        self.lbl_currents = ttk.Label(
+            status_box,
+            text="I_K / I_ZD: 0.00 / 0.00 mA",
+            font=(self.font_family, 9),
+            wraplength=180,
+        )
+        self.lbl_currents.grid(row=2, column=1, sticky="w", padx=10, pady=2)
+
         self.lbl_out = tk.Label(
             status_box,
             text="DC-DC 出力: OFF (0.0V)",
@@ -175,7 +237,7 @@ class DelayCircuitSimulator:
             fg="#c9d1d9",
             pady=4,
         )
-        self.lbl_out.grid(row=2, column=0, columnspan=2, sticky="ew", padx=4, pady=(6, 2))
+        self.lbl_out.grid(row=3, column=0, columnspan=2, sticky="ew", padx=4, pady=(6, 2))
         status_box.columnconfigure(0, weight=1)
         status_box.columnconfigure(1, weight=1)
 
@@ -212,7 +274,7 @@ class DelayCircuitSimulator:
         bottom_frame.pack(fill=tk.BOTH, expand=False, pady=(10, 0))
 
         # 左：操作パネル
-        ctrl_box = ttk.LabelFrame(bottom_frame, text="コントロール", padding=10, width=320)
+        ctrl_box = ttk.LabelFrame(bottom_frame, text="コントロール", padding=6, width=320)
         ctrl_box.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 8))
         ctrl_box.pack_propagate(False)
 
@@ -226,11 +288,11 @@ class DelayCircuitSimulator:
             activebackground="#b62324",
             activeforeground="white",
             relief=tk.FLAT,
-            pady=8,
+            pady=4,
             cursor="hand2",
             command=self._toggle_ig,
         )
-        self.btn_ig.pack(fill=tk.X, pady=(0, 12))
+        self.btn_ig.pack(fill=tk.X, pady=(0, 6))
 
         # C1容量スライダー
         c1_header = ttk.Frame(ctrl_box)
@@ -253,26 +315,91 @@ class DelayCircuitSimulator:
         )
         self.scale_c1.pack(fill=tk.X, pady=(2, 4))
 
+        # ON/OFF遅延の目安
         self.lbl_tau_est = ttk.Label(
             ctrl_box,
-            text="目安: ON約4.9秒 / OFF約22.3秒",
+            text="目安: ON/OFF遅延を計算中",
             font=(self.font_family, 8),
             foreground="#57606a",
+            wraplength=300,
         )
-        self.lbl_tau_est.pack(anchor="w", pady=(0, 10))
+        self.lbl_tau_est.pack(anchor="w", pady=(0, 1))
+
+        # ゲート直列抵抗Rkの有無
+        gate_options = ttk.Frame(ctrl_box)
+        gate_options.pack(fill=tk.X, pady=(0, 2))
+        ttk.Label(
+            gate_options, text="ゲート抵抗:", font=(self.font_family, 9, "bold")
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Radiobutton(
+            gate_options,
+            text="対策なし",
+            value=False,
+            variable=self.gate_resistor_enabled,
+            command=self._on_circuit_options_change,
+        ).pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            gate_options,
+            text="Rk 1kΩ",
+            value=True,
+            variable=self.gate_resistor_enabled,
+            command=self._on_circuit_options_change,
+        ).pack(side=tk.LEFT)
+
+        # C1–REF間の直列抵抗Rsの有無
+        ref_options = ttk.Frame(ctrl_box)
+        ref_options.pack(fill=tk.X, pady=(0, 2))
+        ttk.Label(
+            ref_options, text="C1–REF:", font=(self.font_family, 9, "bold")
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Radiobutton(
+            ref_options,
+            text="直結",
+            value=False,
+            variable=self.ref_series_resistor,
+            command=self._on_circuit_options_change,
+        ).pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            ref_options,
+            text="Rs 100kΩ",
+            value=True,
+            variable=self.ref_series_resistor,
+            command=self._on_circuit_options_change,
+        ).pack(side=tk.LEFT)
+
+        # IG OFF時の入力状態（オープン／GND）
+        discharge_options = ttk.Frame(ctrl_box)
+        discharge_options.pack(fill=tk.X, pady=(0, 2))
+        ttk.Label(
+            discharge_options, text="IG OFF時:", font=(self.font_family, 9, "bold")
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Radiobutton(
+            discharge_options,
+            text="オープン",
+            value="open",
+            variable=self.ig_off_mode,
+            command=self._on_circuit_options_change,
+        ).pack(side=tk.LEFT)
+        ttk.Radiobutton(
+            discharge_options,
+            text="GNDに落ちる",
+            value="ground",
+            variable=self.ig_off_mode,
+            command=self._on_circuit_options_change,
+        ).pack(side=tk.LEFT)
 
         # 高速放電ダイオード
         self.chk_fast = ttk.Checkbutton(
             ctrl_box,
-            text="高速放電ダイオード有効（OFF遅延なし）",
+            text="高速放電ダイオード有効（GND時）",
             variable=self.fast_discharge,
             command=self._on_fast_toggle,
         )
-        self.chk_fast.pack(anchor="w", pady=(0, 10))
+        self.chk_fast.pack(anchor="w")
 
         # 再生速度
         speed_frame = ttk.Frame(ctrl_box)
-        speed_frame.pack(fill=tk.X, pady=(0, 12))
+        speed_frame.pack(fill=tk.X)
         ttk.Label(speed_frame, text="シミュレーション速度:", font=(self.font_family, 9)).pack(
             side=tk.LEFT
         )
@@ -288,7 +415,7 @@ class DelayCircuitSimulator:
 
         # 右：リアルタイム波形キャンバス
         wave_box = ttk.LabelFrame(
-            bottom_frame, text="REF (C1) 電圧推移 ＆ 出力ON区間（直近60秒）", padding=6
+            bottom_frame, text="C1・REF電圧推移 ＆ 出力ON区間（直近60秒）", padding=6
         )
         wave_box.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
 
@@ -301,6 +428,7 @@ class DelayCircuitSimulator:
     # 回路図のベース描画
     # ==========================================================
     def _draw_schematic_base(self):
+        """回路図の配線とパーツを描画し、後で更新する要素のIDを保持する。"""
         c = self.sch_canvas
 
         # ブロック枠
@@ -330,12 +458,13 @@ class DelayCircuitSimulator:
             c.create_line(80, 108, 80, 62, 104, 62, width=2, fill="#30363d", dash=(3, 3)),
             c.create_line(162, 62, 184, 62, 184, 108, width=2, fill="#30363d", dash=(3, 3)),
         ]
-        # R1 -> NODE_REF -> C1 / R2 / TL431 REF
+        # R1 -> C1/R2の接続点 -> Rs -> TL431 REF
         self.wire_items["ref_node"] = [
             c.create_line(168, 108, 274, 108, width=2.5, fill="#484f58"),
             c.create_line(205, 108, 205, 168, width=2.5, fill="#484f58"),
             c.create_line(255, 108, 255, 168, width=2.5, fill="#484f58"),
-            c.create_line(274, 108, 274, 228, 288, 228, width=2.5, fill="#484f58"),
+            c.create_line(274, 108, 274, 142, width=2.5, fill="#484f58"),
+            c.create_line(274, 162, 274, 228, 288, 228, width=2.5, fill="#484f58"),
         ]
         # GND配線
         self.wire_items["gnd"] = [
@@ -357,9 +486,10 @@ class DelayCircuitSimulator:
             c.create_line(580, 65, 580, 86, width=3, fill="#f85149"),
         ]
 
-        # ゲートライン（TL431カソード <-> R3 <-> ZD <-> MOSFETゲート）
+        # Rkは、ゲート・ZD・R3の接続点とTL431カソードの間に入る。
         self.wire_items["gate"] = [
-            c.create_line(316, 196, 316, 162, 545, 162, width=2.5, fill="#f85149"),
+            c.create_line(316, 196, 316, 162, 347, 162, width=2.5, fill="#f85149"),
+            c.create_line(367, 162, 545, 162, width=2.5, fill="#f85149"),
             c.create_line(435, 142, 435, 162, width=2.5, fill="#f85149"),
             c.create_line(495, 142, 495, 162, width=2.5, fill="#f85149"),
         ]
@@ -385,6 +515,16 @@ class DelayCircuitSimulator:
         self.txt_c1_label = c.find_withtag("label_C1")[0]
         # R2
         self._make_part_box("R2", 236, 168, 274, 240, "R2\n100k", "#21262d")
+        # RsはREFへの分岐だけに入り、C1とR2の接続点はその手前に残る。
+        self._make_part_box("Rs", 264, 142, 284, 162, "Rs", "#21262d")
+        self.txt_rs_value = c.create_text(
+            304,
+            152,
+            text="直結",
+            fill="#8b949e",
+            font=(self.font_family, 8, "bold"),
+            tags=("part_Rs",),
+        )
         # TL431
         self._make_part_box("TL431", 288, 196, 344, 260, "TL431\n2.5V", "#21262d")
         c.create_text(294, 228, text="R", fill="#8b949e", font=(self.font_family, 7, "bold"))
@@ -401,6 +541,11 @@ class DelayCircuitSimulator:
         self._make_part_box("R3", 415, 86, 455, 142, "R3\n10kΩ", "#21262d")
         # ZD
         self._make_part_box("ZD", 473, 86, 517, 142, "ZD\n12V", "#21262d")
+        # Rk（TL431カソード側に入れる直列抵抗：オプション）
+        self._make_part_box("Rk", 347, 153, 367, 171, "Rk", "#21262d")
+        self.txt_rk_value = c.create_text(
+            356, 180, text="直結", fill="#8b949e", font=(self.font_family, 7, "bold")
+        )
         # P-MOSFET
         self._make_part_box("MOSFET", 545, 86, 622, 186, "P-MOS\nFET", "#21262d")
         c.create_text(580, 95, text="S", fill="#8b949e", font=(self.font_family, 8, "bold"))
@@ -411,12 +556,16 @@ class DelayCircuitSimulator:
         self._make_part_box("DCDC", 515, 232, 655, 294, "昇降圧 DC-DC\n(出力: OFF)", "#21262d")
         self.txt_dcdc_label = c.find_withtag("label_DCDC")[0]
 
-        # REF電圧のリアルタイム吹き出し
+        # C1電圧の表示。REF電圧は動作モニター側に表示する。
         self.txt_vref_badge = c.create_text(
             205, 148, text="0.00V", fill="#58a6ff", font=(self.font_family, 9, "bold")
         )
 
     def _make_part_box(self, key: str, x1: int, y1: int, x2: int, y2: int, text: str, fill: str):
+        """クリックで解説を表示できるパーツの枠とラベルを作成する。
+
+        keyはPARTS_INFOのキーと一致させる。
+        """
         c = self.sch_canvas
         tag = f"part_{key}"
         rect = c.create_rectangle(
@@ -440,6 +589,7 @@ class DelayCircuitSimulator:
     # 操作イベント
     # ==========================================================
     def _select_part(self, key: str):
+        """選択したパーツの解説を表示し、回路図上で強調する。"""
         self.selected_part = key
         info = PARTS_INFO[key]
         self.lbl_part_title.config(text=info["title"])
@@ -454,6 +604,7 @@ class DelayCircuitSimulator:
         self._update_schematic_visuals()
 
     def _toggle_ig(self):
+        """IGのON/OFFを切り替え、ボタンと回路図の表示に反映する。"""
         self.circuit.ig_on = not self.circuit.ig_on
         if self.circuit.ig_on:
             self.btn_ig.config(
@@ -470,6 +621,7 @@ class DelayCircuitSimulator:
         self._update_schematic_visuals()
 
     def _on_c1_change(self, _=None):
+        """C1容量の変更をモデル、表示、遅延の目安に反映する。"""
         c_uf = round(self.c1_uf.get())
         self.circuit.c1_uf = self.c1_uf.get()
         self.lbl_c1_val.config(text=f"{c_uf} μF")
@@ -477,21 +629,35 @@ class DelayCircuitSimulator:
         self._update_tau_label()
 
     def _on_fast_toggle(self):
+        """高速放電ダイオードの有無をモデルと表示に反映する。"""
         self.circuit.fast_discharge = self.fast_discharge.get()
         self._update_tau_label()
         self._update_schematic_visuals()
 
+    def _on_circuit_options_change(self):
+        """Rk・Rs・IG OFF状態の選択をモデルと表示に反映する。"""
+        self.circuit.gate_resistor_enabled = self.gate_resistor_enabled.get()
+        self.circuit.ref_series_resistor = self.ref_series_resistor.get()
+        self.circuit.ig_off_mode = self.ig_off_mode.get()
+        self._update_tau_label()
+        self._update_schematic_visuals()
+        self._update_status_labels()
+
     def _update_tau_label(self):
+        """現在の回路条件から、ON/OFF遅延の目安を更新する。"""
         self.circuit.c1_uf = self.c1_uf.get()
         t_on, t_off = self.circuit.estimate_delays()
-        if self.circuit.fast_discharge:
-            t_off_str = "約0.5秒（即OFF）"
-        else:
-            t_off_str = f"約{t_off:.1f}秒"
+        discharge = "オープン" if self.circuit.ig_off_mode == "open" else "GND"
+        t_off_str = f"{discharge} 約{t_off:.1f}秒"
+        if self.circuit.fast_discharge and self.circuit.ig_off_mode == "ground":
+            t_off_str += "（高速放電）"
 
-        self.lbl_tau_est.config(text=f"目安: ON約{t_on:.1f}秒 / OFF{t_off_str}")
+        self.lbl_tau_est.config(
+            text=f"定電流近似: ON約{t_on:.1f}秒 / OFF {t_off_str}"
+        )
 
     def _reset_sim(self):
+        """動作状態と波形を初期化する（回路オプションの選択は維持する）。"""
         self.circuit.reset()
         self.btn_ig.config(
             text="IG スイッチ: OFF（クリックでON）",
@@ -505,6 +671,7 @@ class DelayCircuitSimulator:
     # 物理シミュレーション更新
     # ==========================================================
     def _tick(self):
+        """再生速度に応じてモデルを1ステップ進め、画面を更新して次回を予約する。"""
         dt_sim = self.dt_real * self.speed_mult.get()
         self.circuit.c1_uf = self.c1_uf.get()
         self.circuit.fast_discharge = self.fast_discharge.get()
@@ -518,9 +685,34 @@ class DelayCircuitSimulator:
         self.root.after(int(self.dt_real * 1000), self._tick)
 
     def _update_status_labels(self):
+        """動作モニターの電圧・電流・ON/OFF表示を更新する。"""
         self.lbl_time.config(text=f"経過時間: {self.circuit.sim_time:.1f} 秒")
-        self.lbl_vref.config(text=f"REF (C1) 電圧: {self.circuit.v_ref:.2f} V")
+        self.lbl_vref.config(
+            text=f"C1: {self.circuit.v_c1:.2f} V\nREF: {self.circuit.v_ref:.2f} V"
+        )
         self.lbl_vgate.config(text=f"ゲート電圧: {self.circuit.v_gate:.2f} V")
+        self.lbl_vgs.config(text=f"VGS: {self.circuit.v_gs:.2f} V")
+
+        def current_text(current, undefined_text):
+            """電流をmA表記にする。モデルで定義できない（None）場合は代替文を返す。"""
+            if current is None:
+                return undefined_text
+            return f"{current * 1000:.2f}mA"
+
+        self.lbl_currents.config(
+            text=(
+                f"I_K {current_text(self.circuit.tl431_current_a, '未定義')} / "
+                f"I_ZD {current_text(self.circuit.zener_current_a, '外部制限なし')}"
+            )
+        )
+        # 最小カソード電流を下回る場合は、動作条件を満たさないことを追記する。
+        if (
+            self.circuit.tl431_current_a is not None
+            and self.circuit.tl431_current_a < TL431_MIN_CATHODE_CURRENT_A
+        ):
+            self.lbl_currents.config(
+                text=f"{self.lbl_currents.cget('text')}（I_K<1mA）"
+            )
         self.lbl_tl431.config(
             text="TL431: ON (導通)" if self.circuit.tl431_on else "TL431: OFF (遮断)",
             foreground="#238636" if self.circuit.tl431_on else "#57606a",
@@ -539,6 +731,7 @@ class DelayCircuitSimulator:
             )
 
     def _update_schematic_visuals(self):
+        """回路の状態と選択中のパーツに合わせて、回路図の色と文字を更新する。"""
         c = self.sch_canvas
 
         # 配線色の動的更新
@@ -554,7 +747,7 @@ class DelayCircuitSimulator:
         for item in self.wire_items["d_fast"]:
             c.itemconfig(item, fill=d_color, dash=() if d_fast_active else (3, 3))
 
-        # REFノード色
+        # C1/REFノードの色（導通中は緑、充電・放電中は黄、ほぼ0Vなら灰）
         ref_color = "#3fb950" if self.circuit.tl431_on else ("#d29922" if self.circuit.v_ref > 0.1 else "#484f58")
         for item in self.wire_items["ref_node"]:
             c.itemconfig(item, fill=ref_color)
@@ -602,18 +795,27 @@ class DelayCircuitSimulator:
         # テキスト更新
         c.itemconfig(
             self.txt_vref_badge,
-            text=f"{self.circuit.v_ref:.2f}V",
+            text=f"C1 {self.circuit.v_c1:.2f}V",
             fill="#3fb950" if self.circuit.tl431_on else "#58a6ff",
         )
         c.itemconfig(
             self.txt_dcdc_label,
             text=f"昇降圧 DC-DC\n(出力: {'ON ' + str(self.circuit.v_bat) + 'V' if self.circuit.mosfet_on else 'OFF'})",
         )
+        c.itemconfig(
+            self.txt_rk_value,
+            text="1kΩ" if self.circuit.gate_resistor_enabled else "直結",
+        )
+        c.itemconfig(
+            self.txt_rs_value,
+            text="100kΩ" if self.circuit.ref_series_resistor else "直結",
+        )
 
     # ==========================================================
     # 波形グラフ描画
     # ==========================================================
     def _draw_waveform(self):
+        """直近の履歴から、C1・REFの電圧波形とMOSFETのON区間を再描画する。"""
         c = self.wave_canvas
         c.delete("all")
 
@@ -628,9 +830,11 @@ class DelayCircuitSimulator:
         t_start = t_end - self.window_sec
 
         def tx(t: float) -> float:
+            """時刻をキャンバスのX座標に変換する。"""
             return pad_l + ((t - t_start) / self.window_sec) * plot_w
 
         def ty(v: float) -> float:
+            """電圧をキャンバスのY座標に変換する（表示範囲外は端に丸める）。"""
             clamped = max(0.0, min(v_max, v))
             return pad_t + plot_h * (1.0 - clamped / v_max)
 
@@ -658,8 +862,9 @@ class DelayCircuitSimulator:
         # MOSFET ON区間の背景ハイライト
         pts = [p for p in self.circuit.history if p[0] >= t_start]
         if len(pts) >= 2:
+            # 履歴を走査し、ONからOFFまでの区間ごとに背景を塗る。
             on_start = None
-            for t, _, is_on in pts:
+            for t, _, _, is_on in pts:
                 if is_on and on_start is None:
                     on_start = t
                 elif not is_on and on_start is not None:
@@ -668,6 +873,7 @@ class DelayCircuitSimulator:
                         fill="#122d1e", outline=""
                     )
                     on_start = None
+            # 現在もONが続いている区間は、最新の点まで塗る。
             if on_start is not None:
                 c.create_rectangle(
                     tx(on_start), pad_t, tx(pts[-1][0]), h - pad_b,
@@ -684,12 +890,18 @@ class DelayCircuitSimulator:
 
         # 波形カーブ
         if len(pts) >= 2:
+            # C1電圧（青）
             coords = []
-            for t, v, _ in pts:
+            for t, v, _, _ in pts:
                 coords.extend([tx(t), ty(v)])
             c.create_line(*coords, fill="#58a6ff", width=2.5, smooth=False)
 
-            # 現在点マーカー
+            # REF電圧（橙）
+            ref_coords = []
+            for t, _, v_ref, _ in pts:
+                ref_coords.extend([tx(t), ty(v_ref)])
+            c.create_line(*ref_coords, fill="#f0883e", width=1.8, smooth=False)
+            # C1波形の現在点マーカー
             last_x, last_y = tx(pts[-1][0]), ty(pts[-1][1])
             c.create_oval(
                 last_x - 4, last_y - 4, last_x + 4, last_y + 4,
@@ -704,7 +916,7 @@ class DelayCircuitSimulator:
         # 凡例
         c.create_text(
             pad_l + 8, pad_t + 10,
-            text="■ 青線: REF(C1)電圧   ■ 緑背景: MOSFET ON（DC-DC通電）",
+            text="■ 青: C1   ■ 橙: REF   ■ 緑背景: MOSFET ON",
             anchor="w",
             fill="#c9d1d9",
             font=(self.font_family, 8),
@@ -712,6 +924,7 @@ class DelayCircuitSimulator:
 
 
 def main():
+    """ウィンドウを作成してアプリを起動する。"""
     root = tk.Tk()
     DelayCircuitSimulator(root)
     root.mainloop()
